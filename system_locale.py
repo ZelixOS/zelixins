@@ -8,16 +8,49 @@ import re
 import sys
 from desktop_catalog import desktops_for
 
-SYSTEM_LANGUAGES = (
-    ('English', 'en_US.UTF-8'),
-    ('Türkçe', 'tr_TR.UTF-8'),
-    ('Español', 'es_ES.UTF-8'),
+DEFAULT_LANGUAGES = (
+    ('en_US.UTF-8', 'en_US.UTF-8'),
+    ('tr_TR.UTF-8', 'tr_TR.UTF-8'),
+    ('es_ES.UTF-8', 'es_ES.UTF-8'),
 )
-UI_LOCALES = dict(zip(('en', 'tr', 'es'), (locale for _, locale in SYSTEM_LANGUAGES)))
+UI_LOCALES = dict(zip(('en', 'tr', 'es'), (locale for _, locale in DEFAULT_LANGUAGES)))
+
+
+def available_system_languages(supported=Path('/usr/share/i18n/SUPPORTED')):
+    """List UTF-8 locales provided by the live system's glibc data."""
+    if not supported.is_file():
+        return DEFAULT_LANGUAGES
+    locales = set()
+    for line in supported.read_text(encoding='utf-8').splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1] == 'UTF-8':
+            locale = fields[0]
+            if '.' not in locale:
+                base, separator, modifier = locale.partition('@')
+                locale = base + '.UTF-8' + (separator + modifier if separator else '')
+            if re.fullmatch(r'[A-Za-z0-9_.-]+\.UTF-8(?:@[A-Za-z0-9_-]+)?', locale):
+                locales.add(locale)
+    locales.update(UI_LOCALES.values())
+    return tuple((locale, locale) for locale in sorted(locales))
+
+
+SYSTEM_LANGUAGES = available_system_languages()
+
+
+def locale_gen_entry(locale, supported=Path('/usr/share/i18n/SUPPORTED')):
+    if supported.is_file():
+        for line in supported.read_text(encoding='utf-8').splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[1] == 'UTF-8':
+                base, separator, modifier = fields[0].partition('@')
+                canonical = (base if '.' in base else base + '.UTF-8') + (separator + modifier if separator else '')
+                if canonical == locale:
+                    return line
+    return locale + ' UTF-8'
 
 
 def configure_locale(target, locale, desktops):
-    if locale not in UI_LOCALES.values():
+    if locale not in {value for _, value in SYSTEM_LANGUAGES}:
         raise ValueError('Unsupported system language: ' + str(locale))
     selected = {desktop.slug for desktop in desktops_for(desktops)}
     target = Path(target).resolve()
@@ -75,7 +108,7 @@ def configure_locale(target, locale, desktops):
     gen = safe(target/'etc/locale.gen')
     lines = gen.read_text().splitlines() if gen.exists() else []
     for required in dict.fromkeys((locale, 'en_US.UTF-8')):
-        entry = required+' UTF-8'
+        entry = locale_gen_entry(required)
         match = next((i for i, line in enumerate(lines) if line.lstrip('# ').strip() == entry), None)
         if match is None:
             lines.append(entry)

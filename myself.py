@@ -2,7 +2,7 @@
 import sys
 import os
 import json
-import uuid
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import re
 import socket
@@ -10,24 +10,32 @@ import urllib.request
 import tempfile
 import html
 import hashlib
-from install_profiles import PROFILES, COMPONENTS, ZELIX_APPS, preset, effective_components
+from install_profiles import effective_components
 from installer_translations import extend_languages, PACKAGE_ES
-from installer_support import (selected_greeter, validate_choices, build_partitions,
-                               partition_path, ZELIX_PACKAGES, post_install_packages)
-from desktop_catalog import DESKTOPS, desktops_for, appearance_packages
+from installer_support import (validate_choices,
+                               ZELIX_PACKAGES, MULTILIB_PACKAGES, post_install_packages)
+from desktop_catalog import desktops_for, appearance_packages, compatible_greeters
 from desktop_page import DesktopPage
 from installation_type_page import InstallationTypePage
 from bottom_navigation import BottomNavigation
 from language_support import apply_qt_language
 from system_locale import SYSTEM_LANGUAGES, UI_LOCALES
+from branding import brand_text, asset_path, install_brand_styles, themed, PAGE_TITLE_STYLE
+from theme_support import is_dark, light_css
+from preflight import available_packages, check_installation
+from keyboard_layout import AppKeyboardLayout
+from mirror_speed import fastest_mirrors
+from settings_profile import read_settings, write_settings
+from urllib.parse import urlsplit
 from disk_page import DiskConfigPage
-from disk_layout import FILESYSTEM_PACKAGES
+from disk_layout import FILESYSTEM_PACKAGES, mount_specs
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QLineEdit, QPushButton,
     QVBoxLayout, QStackedWidget, QFrame, QComboBox, QHBoxLayout,
     QFormLayout, QListWidget, QListWidgetItem, QCheckBox, QMessageBox,
     QSpacerItem, QSizePolicy, QPlainTextEdit, QTreeWidget, QTreeWidgetItem,
-    QAbstractItemView
+    QScrollArea,
+    QAbstractItemView, QFileDialog
 )
 from PyQt6.QtCore import Qt, QProcess, QTimer
 from PyQt6.QtGui import QPixmap, QIcon
@@ -38,7 +46,7 @@ from PyQt6.QtGui import QPixmap, QIcon
 LANGUAGES = {
     "tr": {
         # Welcome
-        "welcome_subtitle": "Geleceğin başlangıcına hoş geldiniz.",
+        "welcome_subtitle": "Özgürlüğü Hisset.",
         "start_install": "KURULUMA BAŞLA",
         "lang_label": "Dil / Language",
 
@@ -189,7 +197,7 @@ LANGUAGES = {
     },
     "en": {
         # Welcome
-        "welcome_subtitle": "Welcome to the vision of the future.",
+        "welcome_subtitle": "Feel the Freedom.",
         "start_install": "START INSTALLATION",
         "lang_label": "Language / Dil",
         "no_internet_msg": "An active internet connection is required for installation. Please check your network settings.",
@@ -419,9 +427,13 @@ def get_current_keymap():
     """Detects current keyboard layout."""
     try:
         res = subprocess.run(["localectl", "status"], capture_output=True, text=True)
-        for line in res.stdout.split('\n'):
-            if "X11 Layout" in line:
-                return line.split(":")[1].strip()
+        fields = dict(line.strip().split(':', 1) for line in res.stdout.splitlines() if ':' in line)
+        for field in ('VC Keymap', 'X11 Layout'):
+            value = fields.get(field, '').strip()
+            if value and value != '(unset)':
+                if field == 'X11 Layout' and value == 'tr' and fields.get('X11 Variant', '').strip() == 'f':
+                    return 'trf'
+                return value
     except:
         pass
     return None
@@ -441,7 +453,6 @@ def get_current_timezone():
 def scan_disks():
     """Scans available disks via lsblk."""
     unknown_model = get_text("disk_unknown_model")
-    fallback = [get_text("disk_fallback")]
     try:
         result = subprocess.run(
             ['lsblk', '-d', '-n', '-o', 'NAME,SIZE,MODEL,TYPE'],
@@ -455,13 +466,13 @@ def scan_disks():
                     parts = parts[:-1]
                     name = parts[0]
                     # Skip loop and ram devices
-                    if name.startswith("loop") or name.startswith("ram"):
+                    if name.startswith(("loop", "ram", "zram")):
                         continue
                     dev_path = f"/dev/{name}"
                     size = parts[1]
                     model = " ".join(parts[2:]) if len(parts) > 2 else unknown_model
                     disks.append(f"{dev_path} ({size}) - {model}")
-        return disks if disks else fallback
+        return disks
     except Exception:
         return []
 
@@ -482,6 +493,31 @@ def get_disk_size_bytes(disk_path):
 #  Base page
 # ─────────────────────────────────────────────
 
+_probes = ThreadPoolExecutor(max_workers=2)
+
+
+class BackgroundCheck(QTimer):
+    """Deliver only the latest requested result on the Qt thread."""
+
+    def __init__(self, parent, receive):
+        super().__init__(parent)
+        self.receive = receive
+        self.future = None
+        self.timeout.connect(self.collect)
+
+    def submit(self, probe):
+        if self.future is not None:
+            self.future.cancel()
+        self.future = _probes.submit(probe)
+        self.start(100)
+
+    def collect(self):
+        if self.future.done():
+            self.stop()
+            future, self.future = self.future, None
+            self.receive(future.result())
+
+
 class InstallerPage(QWidget):
     """Base page class with shared layout."""
     def __init__(self, parent=None):
@@ -489,7 +525,7 @@ class InstallerPage(QWidget):
         self.main_window = parent
         # Use 'main_layout' to avoid shadowing QWidget.layout()
         self.main_layout = QVBoxLayout(self)
-        self.main_layout.setContentsMargins(40, 40, 40, 40)
+        self.main_layout.setContentsMargins(32, 28, 32, 24)
 
     def retranslate(self):
         """Override in subclasses to refresh all translatable text."""
@@ -507,7 +543,7 @@ class WelcomePage(InstallerPage):
         spacer_top = QSpacerItem(20, 40, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         self.main_layout.addItem(spacer_top)
 
-        title = QLabel("ZelixOS")
+        title = QLabel(brand_text('name', 'ZelixOS'))
         title.setStyleSheet("font-size: 76px; font-weight: bold; color: #FFFFFF; letter-spacing: 2px;")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -517,10 +553,7 @@ class WelcomePage(InstallerPage):
 
         # Logo
         self.logo_label = QLabel()
-        dirr = os.path.dirname(os.path.realpath(__file__))
-        local_logo = os.path.join(dirr, "icons", "zelixos_logo.png")
-        logo_path = local_logo if os.path.exists(local_logo) else "/usr/share/zelixins/icons/zelixos_logo.png"
-        self.logo_pixmap = QPixmap(logo_path)
+        self.logo_pixmap = QPixmap(str(asset_path('logo', 'icons/zelixos_logo.png')))
         if not self.logo_pixmap.isNull():
             scaled_logo = self.logo_pixmap.scaled(350, 350, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             self.logo_label.setPixmap(scaled_logo)
@@ -569,15 +602,30 @@ class WelcomePage(InstallerPage):
         spacer_bottom = QSpacerItem(20, 40, QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
         self.main_layout.addItem(spacer_bottom)
         
+        self.network_check = BackgroundCheck(self, self.show_network_status)
+        self.start_btn.setEnabled(False)
         self.refresh_timer = QTimer(self)
         self.refresh_timer.timeout.connect(self.update_internet_status)
-        self.refresh_timer.start(5000) # Check every 5s
+        self.refresh_timer.setInterval(5000)
 
         self.retranslate()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_timer.start()
         self.update_internet_status()
 
+    def hideEvent(self, event):
+        self.refresh_timer.stop()
+        super().hideEvent(event)
+
     def update_internet_status(self):
-        has_net = check_internet()
+        if not self.isVisible():
+            return
+        if self.network_check.future is None:
+            self.network_check.submit(check_internet)
+
+    def show_network_status(self, has_net):
         if has_net:
             self.start_btn.setEnabled(True)
             self.net_warn.hide()
@@ -616,14 +664,26 @@ class SystemConfigPage(InstallerPage):
         ("Systemd-boot (UEFI)",  "Systemd-boot"),
         ("GRUB (BIOS/UEFI)",     "Grub"),
         ("rEFInd (UEFI)",        "Refind"),
+        ("Limine (UEFI)",        "Limine"),
     ]
 
     def __init__(self, parent):
         super().__init__(parent)
 
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet('QScrollArea { background: #0b0b0c; border: none; } QScrollBar:vertical { background: #0b0b0c; width: 7px; } QScrollBar::handle:vertical { background: #55555a; min-height: 28px; }')
+        content = QWidget()
+        content.setObjectName('systemContent')
+        content.setStyleSheet('QWidget#systemContent { background: #0b0b0c; }')
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 8, 0)
+        content_layout.setSpacing(12)
+
         self.title_label = QLabel()
-        self.title_label.setStyleSheet("font-size: 28px; color: #eff0f1; font-weight: bold; margin-bottom: 20px;")
-        self.main_layout.addWidget(self.title_label)
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
+        content_layout.addWidget(self.title_label)
 
         self.form_layout = QFormLayout()
         self.form_layout.setSpacing(20)
@@ -633,6 +693,11 @@ class SystemConfigPage(InstallerPage):
 
         self.system_language_label = QLabel()
         self.system_language_combo = QComboBox()
+        self.system_language_combo.setEditable(True)
+        self.system_language_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.system_language_combo.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self.system_language_combo.completer().setCompletionMode(
+            self.system_language_combo.completer().CompletionMode.PopupCompletion)
         self.system_language_combo.addItem('', 'installer')
         for name, locale in SYSTEM_LANGUAGES:
             self.system_language_combo.addItem(name, locale)
@@ -647,6 +712,7 @@ class SystemConfigPage(InstallerPage):
         self.kb_combo = QComboBox()
         self.kb_combo.setEditable(True)
         self.kb_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.kb_combo.currentTextChanged.connect(self._keyboard_layout_changed)
         self.load_keymaps()
         self.form_layout.addRow(self.kb_label, self.kb_combo)
 
@@ -676,13 +742,21 @@ class SystemConfigPage(InstallerPage):
         # Bootloader
         self.bootloader_label = QLabel()
         self.bootloader_combo = QComboBox()
-        for display, _key in self.BOOTLOADERS:
-            self.bootloader_combo.addItem(display)
+        for display, key in self.BOOTLOADERS:
+            self.bootloader_combo.addItem(display, key)
         if not is_uefi():
-            self.bootloader_combo.setCurrentIndex(1)
+            self.bootloader_combo.setCurrentIndex(self.bootloader_combo.findData('Grub'))
+            for index, (_, key) in enumerate(self.BOOTLOADERS):
+                if key != 'Grub':
+                    self.bootloader_combo.model().item(index).setEnabled(False)
         self.form_layout.addRow(self.bootloader_label, self.bootloader_combo)
 
-        self.main_layout.addLayout(self.form_layout)
+        settings_panel = QFrame()
+        settings_panel.setObjectName('settingsPanel')
+        settings_panel.setStyleSheet('QFrame#settingsPanel { background: #131314; border: 1px solid #26262a; border-radius: 2px; } QLabel { border: none; }')
+        self.form_layout.setContentsMargins(20, 18, 20, 18)
+        settings_panel.setLayout(self.form_layout)
+        content_layout.addWidget(settings_panel)
         
         # UEFI Warning
         self.uefi_warn = QLabel()
@@ -693,9 +767,11 @@ class SystemConfigPage(InstallerPage):
             self.uefi_warn.show()
         else:
             self.uefi_warn.hide()
-        self.main_layout.addWidget(self.uefi_warn)
+        content_layout.addWidget(self.uefi_warn)
 
-        self.main_layout.addStretch()
+        content_layout.addStretch()
+        scroll.setWidget(content)
+        self.main_layout.addWidget(scroll, 1)
 
         nav_layout = QHBoxLayout()
         self.back_btn = QPushButton()
@@ -712,25 +788,28 @@ class SystemConfigPage(InstallerPage):
         self.retranslate()
 
     def load_keymaps(self):
-        keymaps = run_sys_command("localectl list-keymaps", ["us", "trq", "tr-f", "de", "fr", "uk"])
+        keymaps = run_sys_command("localectl list-keymaps", ["us", "trq", "trf", "de", "fr", "uk"])
         self.kb_combo.clear()
         self.kb_combo.addItems(keymaps)
         
         current = get_current_keymap()
-        if current:
-            idx = self.kb_combo.findText(current)
-            if idx >= 0:
-                self.kb_combo.setCurrentIndex(idx)
-            else:
-                # If not found exactly, try to find a match (e.g. "tr" in "trq")
-                for i in range(self.kb_combo.count()):
-                    if current in self.kb_combo.itemText(i):
-                        self.kb_combo.setCurrentIndex(i)
-                        break
-        else:
-            idx = self.kb_combo.findText("trq")
-            if idx >= 0:
-                self.kb_combo.setCurrentIndex(idx)
+        aliases = {'tr': 'trq', 'gb': 'uk'}
+        for candidate in (current, aliases.get(current), 'trq', 'us'):
+            if candidate and (index := self.kb_combo.findText(candidate)) >= 0:
+                self.kb_combo.setCurrentIndex(index)
+                break
+
+    def _keyboard_layout_changed(self, layout):
+        if not hasattr(self.main_window, 'keyboard_layout'):
+            return
+        try:
+            if self.kb_combo.findText(layout) < 0:
+                raise ValueError(get_text('keyboard_invalid'))
+            self.main_window.keyboard_layout.set_layout(layout)
+            self.kb_label.setToolTip('')
+        except (ValueError, RuntimeError) as error:
+            self.main_window.keyboard_layout.clear_layout()
+            self.kb_label.setToolTip(str(error))
 
     def load_timezones(self):
         timezones = run_sys_command("timedatectl list-timezones", [
@@ -755,13 +834,20 @@ class SystemConfigPage(InstallerPage):
         return kernels if kernels else ["linux"]
 
     def selected_system_locale(self):
-        selected = self.system_language_combo.currentData()
+        index = self.system_language_combo.findText(self.system_language_combo.currentText())
+        selected = self.system_language_combo.itemData(index) if index >= 0 else None
+        if selected is None:
+            raise ValueError('Choose a supported system language')
         return UI_LOCALES[_current_lang] if selected == 'installer' else selected
 
     def selected_bootloader(self) -> str:
         """Returns the archinstall bootloader string for the current selection."""
-        idx = self.bootloader_combo.currentIndex()
-        return self.BOOTLOADERS[idx][1] if 0 <= idx < len(self.BOOTLOADERS) else "Systemd-boot"
+        selected = self.bootloader_combo.currentData()
+        if selected not in {key for _, key in self.BOOTLOADERS}:
+            raise ValueError('policy_bootloader')
+        if not is_uefi() and selected != 'Grub':
+            raise ValueError('policy_bios')
+        return selected
 
     def retranslate(self):
         self.title_label.setText(get_text("sys_title"))
@@ -791,79 +877,114 @@ class UserAccountPage(InstallerPage):
     def __init__(self, parent):
         super().__init__(parent)
         self.users = []
+        self.main_layout.setSpacing(12)
+        self.setStyleSheet('''
+            QFrame#accountPanel { background: #131314; border: 1px solid #26262a; border-radius: 2px; }
+            QLabel#sectionHeading { color: #f2f2f3; font-size: 14px; font-weight: 600; border: none; }
+            QFrame#accountPanel QLabel { border: none; }
+        ''')
 
         self.title_label = QLabel()
-        self.title_label.setStyleSheet("font-size: 28px; color: #eff0f1; font-weight: bold; margin-bottom: 10px;")
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
         self.main_layout.addWidget(self.title_label)
 
-        # Root password row (with Confirm Password)
-        root_layout = QHBoxLayout()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setStyleSheet('QScrollArea { background: #0b0b0c; border: none; } QScrollBar:vertical { background: #0b0b0c; width: 7px; } QScrollBar::handle:vertical { background: #55555a; min-height: 28px; }')
+        content = QWidget()
+        content.setObjectName('accountContent')
+        content.setStyleSheet('QWidget#accountContent { background: #0b0b0c; }')
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 8, 0)
+        content_layout.setSpacing(12)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(12)
+
+        root_panel = QFrame()
+        root_panel.setObjectName('accountPanel')
+        root_layout = QVBoxLayout(root_panel)
+        root_layout.setContentsMargins(16, 14, 16, 16)
+        root_layout.setSpacing(8)
+        self.root_section_label = QLabel()
+        self.root_section_label.setObjectName('sectionHeading')
+        root_layout.addWidget(self.root_section_label)
         self.root_pass_label = QLabel()
         self.root_pass = QLineEdit()
         self.root_pass.setEchoMode(QLineEdit.EchoMode.Password)
-        
         self.root_confirm_label = QLabel()
         self.root_confirm = QLineEdit()
         self.root_confirm.setEchoMode(QLineEdit.EchoMode.Password)
-        
         root_layout.addWidget(self.root_pass_label)
         root_layout.addWidget(self.root_pass)
         root_layout.addWidget(self.root_confirm_label)
         root_layout.addWidget(self.root_confirm)
-        self.main_layout.addLayout(root_layout)
 
-        line = QFrame()
-        line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet("background-color: #31363b; margin: 15px 0;")
-        self.main_layout.addWidget(line)
-
-        # User add form
-        user_add_layout = QFormLayout()
+        user_panel = QFrame()
+        user_panel.setObjectName('accountPanel')
+        user_add_layout = QVBoxLayout(user_panel)
+        user_add_layout.setContentsMargins(16, 14, 16, 16)
+        user_add_layout.setSpacing(8)
+        self.user_section_label = QLabel()
+        self.user_section_label.setObjectName('sectionHeading')
+        user_add_layout.addWidget(self.user_section_label)
         self.username_label_w = QLabel()
         self.username_input = QLineEdit()
-
         self.password_label_w = QLabel()
         self.password_input = QLineEdit()
         self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-
         self.password_confirm_label_w = QLabel()
         self.password_confirm_input = QLineEdit()
         self.password_confirm_input.setEchoMode(QLineEdit.EchoMode.Password)
-
         self.admin_check = QCheckBox()
         self.admin_check.setChecked(True)
-
         self.add_user_btn = QPushButton()
-        self.add_user_btn.setStyleSheet("background: #FFFFFF; color: #000000; font-weight: bold; border-radius: 6px; padding: 10px;")
+        self.add_user_btn.setObjectName('primary_btn')
+        self.add_user_btn.setMinimumWidth(150)
         self.add_user_btn.clicked.connect(self.add_user)
+        for label, field in ((self.username_label_w, self.username_input),
+                             (self.password_label_w, self.password_input),
+                             (self.password_confirm_label_w, self.password_confirm_input)):
+            user_add_layout.addWidget(label)
+            user_add_layout.addWidget(field)
+        user_add_layout.addWidget(self.admin_check)
+        user_add_layout.addWidget(self.add_user_btn, 0, Qt.AlignmentFlag.AlignRight)
 
-        user_add_layout.addRow(self.username_label_w, self.username_input)
-        user_add_layout.addRow(self.password_label_w, self.password_input)
-        user_add_layout.addRow(self.password_confirm_label_w, self.password_confirm_input)
-        user_add_layout.addRow("", self.admin_check)
-        user_add_layout.addRow("", self.add_user_btn)
-        self.main_layout.addLayout(user_add_layout)
-
-        # User list
+        saved_panel = QFrame()
+        saved_panel.setObjectName('accountPanel')
+        saved_layout = QVBoxLayout(saved_panel)
+        saved_layout.setContentsMargins(16, 12, 16, 14)
+        saved_layout.setSpacing(8)
+        saved_heading = QHBoxLayout()
         self.added_users_label = QLabel()
-        self.main_layout.addWidget(self.added_users_label)
-        self.user_list_widget = QListWidget()
-        self.user_list_widget.setFixedHeight(100)
-        self.main_layout.addWidget(self.user_list_widget)
-
+        self.added_users_label.setObjectName('sectionHeading')
+        saved_heading.addWidget(self.added_users_label)
+        saved_heading.addStretch()
         self.remove_user_btn = QPushButton()
-        self.remove_user_btn.setStyleSheet("background: #241315; color: #FF7070; border: 1px solid #4A1E22; border-radius: 6px; padding: 8px;")
         self.remove_user_btn.clicked.connect(self.remove_user)
-        self.main_layout.addWidget(self.remove_user_btn)
-
-        self.main_layout.addStretch()
+        saved_heading.addWidget(self.remove_user_btn)
+        saved_layout.addLayout(saved_heading)
+        self.user_list_widget = QListWidget()
+        self.user_list_widget.setFixedHeight(105)
+        saved_layout.addWidget(self.user_list_widget)
+        left_column = QVBoxLayout()
+        left_column.setSpacing(12)
+        left_column.addWidget(user_panel)
+        left_column.addWidget(saved_panel)
+        left_column.addStretch()
+        top_row.addLayout(left_column, 1)
+        top_row.addWidget(root_panel, 1, Qt.AlignmentFlag.AlignTop)
+        content_layout.addLayout(top_row)
+        content_layout.addStretch()
+        scroll.setWidget(content)
+        self.main_layout.addWidget(scroll, 1)
 
         nav_layout = QHBoxLayout()
         self.back_btn = QPushButton()
         self.back_btn.clicked.connect(lambda: self.main_window.prev_page())
         self.next_btn = QPushButton()
         self.next_btn.setObjectName("primary_btn")
-        self.next_btn.clicked.connect(self.validate_and_next)
+        self.next_btn.clicked.connect(self.main_window.next_page)
 
         nav_layout.addWidget(self.back_btn)
         nav_layout.addStretch()
@@ -910,12 +1031,12 @@ class UserAccountPage(InstallerPage):
             self.user_list_widget.takeItem(row)
             self.users.pop(row)
 
-    def validate_and_next(self):
+    def valid_accounts(self):
         root_pw = self.root_pass.text()
         root_confirm_pw = self.root_confirm.text()
         if root_pw != root_confirm_pw:
             QMessageBox.warning(self, get_text("error_title"), get_text("error_passwords_mismatch"))
-            return
+            return False
 
         if not self.users:
             QMessageBox.warning(
@@ -923,11 +1044,16 @@ class UserAccountPage(InstallerPage):
                 get_text("user_validation_title"),
                 get_text("user_validation_msg"),
             )
-            return
-        self.main_window.next_page()
+            return False
+        if not root_pw and not any(user['sudo'] for user in self.users):
+            QMessageBox.warning(self, get_text("error_title"), get_text("user_admin_required"))
+            return False
+        return True
 
     def retranslate(self):
         self.title_label.setText(get_text("user_title"))
+        self.root_section_label.setText(get_text('user_root_section'))
+        self.user_section_label.setText(get_text('user_new_section'))
         self.root_pass_label.setText(get_text("root_pass_label"))
         self.root_pass.setPlaceholderText(get_text("root_pass_placeholder"))
         self.root_confirm_label.setText(get_text("root_confirm_label"))
@@ -959,7 +1085,7 @@ class MirrorConfigPage(InstallerPage):
         super().__init__(parent)
 
         self.title_label = QLabel()
-        self.title_label.setStyleSheet("font-size: 28px; color: #eff0f1; font-weight: bold; margin-bottom: 10px;")
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
         self.main_layout.addWidget(self.title_label)
 
         self.desc_label = QLabel()
@@ -967,9 +1093,28 @@ class MirrorConfigPage(InstallerPage):
         self.desc_label.setWordWrap(True)
         self.main_layout.addWidget(self.desc_label)
 
+        self.ranked = []
+        self.speed_check = QCheckBox()
+        self.speed_check.toggled.connect(self.toggle_speed_check)
+        self.main_layout.addWidget(self.speed_check)
+        self.speed_status = QLabel()
+        self.speed_status.setWordWrap(True)
+        self.speed_status.hide()
+        self.main_layout.addWidget(self.speed_status)
+        self.speed_probe = BackgroundCheck(self, self.speed_finished)
+
         # Multi-selection list with internal keys (English) for archinstall
         self.mirror_list = QListWidget()
         self.mirror_list.setSelectionMode(QListWidget.SelectionMode.MultiSelection)
+        self.mirror_list.setStyleSheet('''
+            QListWidget { background: #131314; border: 1px solid #26262a; border-radius: 2px; }
+            QListWidget::item { min-height: 27px; padding-left: 9px; }
+            QListWidget::item:hover { background: #202023; }
+            QListWidget::item:selected { background: #3a3a3f; color: #f2f2f3; }
+            QScrollBar:vertical { background: #131314; width: 8px; }
+            QScrollBar::handle:vertical { background: #55555a; min-height: 24px; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+        ''')
 
         # (display_name, internal_key) — internal key is what archinstall expects
         self.mirror_regions = [
@@ -1014,8 +1159,36 @@ class MirrorConfigPage(InstallerPage):
 
         self.retranslate()
 
+    def toggle_speed_check(self, enabled):
+        self.ranked = []
+        self.mirror_list.setEnabled(not enabled)
+        self.next_btn.setEnabled(not enabled)
+        self.speed_status.setVisible(enabled)
+        if enabled:
+            self.speed_status.setText(get_text('mirror_testing'))
+            self.speed_probe.submit(fastest_mirrors)
+
+    def speed_finished(self, servers):
+        if not self.speed_check.isChecked():
+            return
+        if not servers:
+            self.speed_check.setChecked(False)
+            self.speed_status.setText(get_text('mirror_test_failed'))
+            self.speed_status.show()
+            return
+        self.ranked = servers
+        self.speed_status.setText(', '.join(self.get_selected_regions()))
+        self.next_btn.setEnabled(True)
+
+    def mirror_config(self):
+        if self.ranked:
+            return {'custom_servers': [{'url': url} for url in self.ranked]}
+        regions = self.get_selected_mirrors() or {'Worldwide': list(self.WORLDWIDE_MIRRORS)}
+        return {'mirror_regions': regions}
+
     def get_selected_regions(self):
-        """Returns the internal (English) keys of selected mirror regions."""
+        if self.ranked:
+            return [urlsplit(server).hostname for server in self.ranked]
         return [item.data(Qt.ItemDataRole.UserRole) for item in self.mirror_list.selectedItems()]
 
     def get_selected_mirrors(self):
@@ -1026,6 +1199,9 @@ class MirrorConfigPage(InstallerPage):
         }
 
     def retranslate(self):
+        self.speed_check.setText(get_text('mirror_fastest'))
+        if self.speed_check.isChecked() and not self.ranked:
+            self.speed_status.setText(get_text('mirror_testing'))
         for index, (_display, key) in enumerate(self.mirror_regions):
             self.mirror_list.item(index).setText(get_text('region_' + key))
         self.title_label.setText(get_text("mirror_title"))
@@ -1176,7 +1352,7 @@ class ExtraPackagesPage(InstallerPage):
         super().__init__(parent)
 
         self.title_label = QLabel()
-        self.title_label.setStyleSheet("font-size: 28px; color: #eff0f1; font-weight: bold; margin-bottom: 5px;")
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
         self.main_layout.addWidget(self.title_label)
 
         self.desc_label = QLabel()
@@ -1200,7 +1376,7 @@ class ExtraPackagesPage(InstallerPage):
             QTreeWidget {
                 background: #17181D;
                 border: 1px solid #2B2C34;
-                border-radius: 6px;
+                border-radius: 2px;
                 color: #E6E6E6;
                 font-size: 13px;
                 outline: none;
@@ -1215,7 +1391,7 @@ class ExtraPackagesPage(InstallerPage):
             }
             QScrollBar::handle:vertical {
                 background: #55565F;
-                border-radius: 4px;
+                border-radius: 2px;
                 min-height: 24px;
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
@@ -1343,21 +1519,6 @@ class ExtraPackagesPage(InstallerPage):
         state = Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked
         self.package_items[package].setCheckState(0, state)
 
-    @staticmethod
-    def _repository_has_package(package):
-        """Check an exact package name against the enabled pacman repositories."""
-        try:
-            result = subprocess.run(
-                ["pacman", "-Si", "--", package],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=False,
-            )
-            return result.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-
     def _add_custom_package(self):
         package = self.custom_package_input.text().strip().lower()
         if not package:
@@ -1377,10 +1538,12 @@ class ExtraPackagesPage(InstallerPage):
             self.custom_package_input.clear()
             return
 
-        if not self._repository_has_package(package):
+        missing = available_packages([package])
+        if missing != []:
             QMessageBox.warning(
                 self,
                 get_text("extra_custom_check_title"),
+                get_text("preflight_probe_failed") if missing is None else
                 get_text("extra_custom_not_found").format(package=package),
             )
             return
@@ -1440,13 +1603,6 @@ class ExtraPackagesPage(InstallerPage):
         self._update_count()
         self._apply_filter()
         self._update_custom_remove_button()
-
-    def unavailable_custom_packages(self):
-        """Revalidate custom packages immediately before installation starts."""
-        return sorted(
-            package for package in self.custom_packages
-            if self._is_package_selected(package) and not self._repository_has_package(package)
-        )
 
     def _on_tree_item_changed(self, item, _column):
         self._mark_custom()
@@ -1564,7 +1720,7 @@ class SummaryPage(InstallerPage):
         self.main_layout.setSpacing(12)
 
         self.title_label = QLabel()
-        self.title_label.setStyleSheet("font-size: 28px; color: #eff0f1; font-weight: bold;")
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
         self.main_layout.addWidget(self.title_label)
 
         from PyQt6.QtWidgets import QTextBrowser
@@ -1574,7 +1730,7 @@ class SummaryPage(InstallerPage):
             QTextBrowser {
                 background-color: #141519;
                 border: 1px solid #262730;
-                border-radius: 8px;
+                border-radius: 2px;
                 padding: 16px;
                 font-size: 14px;
                 color: #FFFFFF;
@@ -1583,12 +1739,21 @@ class SummaryPage(InstallerPage):
         self.summary_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.main_layout.addWidget(self.summary_box, 1)
 
+        self.checks = []
+        self.probe = BackgroundCheck(self, self.show_checks)
+        self.checks_label = QLabel()
+        self.checks_label.setWordWrap(True)
+        self.main_layout.addWidget(self.checks_label)
+        self.refresh_checks_btn = QPushButton()
+        self.refresh_checks_btn.clicked.connect(self.refresh_checks)
+        self.main_layout.addWidget(self.refresh_checks_btn)
+
         nav_layout = QHBoxLayout()
         self.back_btn = QPushButton()
         self.back_btn.clicked.connect(lambda: self.main_window.prev_page())
 
         self.finish_btn = QPushButton()
-        self.finish_btn.setStyleSheet("background: #FFFFFF; color: #000000; font-weight: bold; font-size: 15px; border-radius: 6px; padding: 12px 24px;")
+        self.finish_btn.setStyleSheet("background: #FFFFFF; color: #000000; font-weight: bold; font-size: 15px; border-radius: 2px; padding: 12px 24px;")
         self.finish_btn.clicked.connect(self.start_install_process)
 
         nav_layout.addWidget(self.back_btn)
@@ -1652,6 +1817,12 @@ class SummaryPage(InstallerPage):
         sec_system = get_text('section_system')
         storage = disk_page.storage_settings()
         home_description = get_text('disk_home_separate').format(filesystem=storage['home_fs']) if storage['separate_home'] else get_text('disk_home_shared')
+        disk_mode = storage.get('mode', 'erase')
+        assigned = (self._row(get_text('disk_existing_root'), disk_page.existing_root_combo.currentData() or '-') +
+                    self._row(get_text('disk_existing_boot'), disk_page.existing_boot_combo.currentData() or '-') +
+                    (self._row(get_text('disk_existing_home'), disk_page.existing_home_combo.currentData())
+                     if disk_mode == 'manual' and disk_page.existing_home_combo.currentData() else '')
+                    if disk_mode != 'erase' else '')
         sec_disk = get_text('section_disk')
         sec_security = get_text('section_security')
         sec_users = get_text('section_users')
@@ -1675,7 +1846,8 @@ class SummaryPage(InstallerPage):
         summary_html = f"""
         <table width="100%" cellspacing="0" cellpadding="0">
           {self._section(sec_system)}
-          {self._row(get_text('system_language'), dict((locale, name) for name, locale in SYSTEM_LANGUAGES)[sys_page.selected_system_locale()])}
+          {self._row(get_text('system_language'), html.escape(dict((locale, name) for name, locale in SYSTEM_LANGUAGES).get(sys_page.selected_system_locale(), sys_page.selected_system_locale())))}
+          {self._row(get_text('summary_zram'), get_text('summary_multilib_on') if disk_page.zram_enabled() else get_text('summary_multilib_off'))}
           {self._row(get_text('summary_desktop').replace('<b>','').replace('</b>',''),
                      ", ".join(self.main_window.desktop_page.selected_desktops()))}
           {self._row(get_text('summary_kb_tz').replace('<b>','').replace('</b>',''),
@@ -1691,10 +1863,12 @@ class SummaryPage(InstallerPage):
           {self._section(sec_disk)}
           {self._row(get_text('summary_disk').replace('<b>','').replace('</b>',''),
                      f'<span style="color:#e74c3c;">{disk_sel}</span>')}
+          {self._row(get_text('summary_disk_mode'), get_text('disk_mode_' + disk_mode))}
+          {assigned}
 
           {self._row(get_text('summary_root_fs'), storage['root_fs'])}
           {self._row(get_text('summary_home_layout'), home_description)}
-          {self._row(get_text('summary_root_space'), str(storage['root_gib']) + ' GiB' if storage['separate_home'] else get_text('disk_root_all'))}
+          {self._row(get_text('summary_root_space'), str(storage['root_gib']) + ' GiB' if disk_mode != 'erase' or storage['separate_home'] else get_text('disk_root_all'))}
 
           {self._section(sec_security)}
           {self._row(get_text('summary_root_pw').replace('<b>','').replace('</b>',''),
@@ -1712,24 +1886,70 @@ class SummaryPage(InstallerPage):
                      f'<span style="color:#3498db;">{extra_pkgs_display}</span>')}
         </table>
         """
-        self.summary_box.setHtml(summary_html)
+        self._summary_html = themed(summary_html)
+        self.refresh_theme()
+        self.refresh_checks()
+
+    def refresh_theme(self):
+        if hasattr(self, '_summary_html'):
+            self.summary_box.setHtml(self._summary_html if is_dark() else light_css(self._summary_html))
+
+    def refresh_checks(self):
+        sys_page = self.main_window.system_page
+        disk_path = self.main_window.disk_page.disk_combo.currentText().split(' ')[0]
+        desktop_names = self.main_window.desktop_page.selected_desktops()
+        try:
+            packages = self._build_package_list(sys_page, desktop_names,
+                self.main_window.desktop_page.selected_greeter(),
+                self.main_window.extra_page.get_selected_packages(),
+                self.main_window.profile_page.get_selected_components())
+            packages += sys_page.selected_kernels()
+            # The live ISO may keep multilib disabled until target configuration.
+            packages = [package for package in packages if package not in MULTILIB_PACKAGES]
+            bootloader = sys_page.selected_bootloader()
+        except ValueError as error:
+            self.probe.stop()
+            self.show_checks([('packages', False, str(error))])
+            return
+        self.checks = []
+        self.finish_btn.setEnabled(False)
+        self.refresh_checks_btn.setEnabled(False)
+        self.checks_label.setText(get_text('preflight_pending'))
+        self.probe.submit(lambda: check_installation(check_internet(), os.path.exists(disk_path),
+            get_disk_size_bytes(disk_path), is_uefi(), bootloader, packages))
+
+    def show_checks(self, checks):
+        self.checks = checks
+        self.refresh_checks_btn.setEnabled(True)
+        lines = []
+        for key, passed, detail in self.checks:
+            status = '✓' if passed else '✗'
+            lines.append(f'{status} {get_text("preflight_" + key)}' + (f' — {get_text(detail)}' if detail else ''))
+        self.checks_label.setText('\n'.join(lines))
+        self.finish_btn.setEnabled(all(passed for _, passed, _ in self.checks))
+        return self.checks
 
     def start_install_process(self):
-        unavailable = self.main_window.extra_page.unavailable_custom_packages()
-        if unavailable:
-            QMessageBox.warning(
-                self,
-                get_text("extra_custom_check_title"),
-                get_text("extra_custom_recheck_failed").format(
-                    packages="\n".join(f"- {package}" for package in unavailable)
-                ),
-            )
+        if not self.main_window.user_page.valid_accounts():
+            return
+        if not self.checks or not all(passed for _, passed, _ in self.checks):
+            QMessageBox.warning(self, get_text('preflight_title'), get_text('preflight_failed'))
             return
 
+        disk_page = self.main_window.disk_page
+        if not disk_page.validate_settings():
+            return
+        if disk_page.selected_mode() == 'erase':
+            disk_message = get_text('confirm_msg') + '\n\n' + disk_page.disk_combo.currentText()
+        else:
+            formatted = [part['dev_path'] for part in disk_page.planned_partitions()
+                         if part['status'] == 'modify']
+            disk_message = (get_text('confirm_preserve_msg') + '\n\n' +
+                            get_text('disk_formatted_partitions').format(partitions=', '.join(formatted)))
         reply = QMessageBox.question(
             self,
             get_text("confirm_title"),
-            get_text("confirm_msg") + "\n\n" + self.main_window.disk_page.disk_combo.currentText(),
+            disk_message,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1761,13 +1981,16 @@ class SummaryPage(InstallerPage):
             base_packages.extend(["grub", "efibootmgr", "os-prober"])
         elif bootloader == "Refind":
             base_packages.append("refind")
+        elif bootloader == "Limine":
+            base_packages.extend(["limine", "efibootmgr"])
         # Systemd-boot doesn't need extra packages
 
-        if {"Hyprland", "Sway"}.intersection(desktop_names):
-            base_packages.append("polkit")
+        if not desktops_for(desktop_names):
+            base_packages = ['sudo', 'polkit']
+
         if greeter == "lightdm-gtk-greeter":
             base_packages.extend(["lightdm", greeter])
-        else:
+        elif greeter:
             base_packages.append(greeter)
 
         # ZelixRepo packages must NOT be passed to archinstall/pacstrap directly,
@@ -1789,15 +2012,7 @@ class SummaryPage(InstallerPage):
                 else:
                     base_packages.append(pkg)
 
-        # Remove duplicates while preserving order
-        seen = set()
-        unique_packages = []
-        for pkg in base_packages:
-            if pkg not in seen:
-                seen.add(pkg)
-                unique_packages.append(pkg)
-
-        return unique_packages
+        return list(dict.fromkeys(base_packages))
 
     @staticmethod
     def _build_custom_commands(multilib_enabled: bool, extra_packages: list) -> list:
@@ -1824,11 +2039,6 @@ class SummaryPage(InstallerPage):
         multilib_enabled = extra_page.is_multilib_enabled()
         components = self.main_window.profile_page.get_selected_components()
 
-        # --- Mirror regions ---
-        mirror_dict = mirror_page.get_selected_mirrors()
-        if not mirror_dict:
-            mirror_dict = {"Worldwide": list(mirror_page.WORLDWIDE_MIRRORS)}
-
         # --- Disk info ---
         selected_disk_path = disk_page.disk_combo.currentText().split(" ")[0]
         desktop_page = self.main_window.desktop_page
@@ -1841,7 +2051,7 @@ class SummaryPage(InstallerPage):
                 raise ValueError("policy_disk_missing")
             # A mounted target may contain the running/live system or user data.
             result = subprocess.run(
-                ["lsblk", "--json", "--output", "TYPE,MOUNTPOINTS", selected_disk_path],
+                ["lsblk", "--json", "--tree", "--output", "TYPE,MOUNTPOINTS", selected_disk_path],
                 capture_output=True, text=True, check=True)
             devices = json.loads(result.stdout)["blockdevices"]
             def mounted(device):
@@ -1851,6 +2061,8 @@ class SummaryPage(InstallerPage):
                 raise ValueError("policy_disk_mounted")
             validate_choices(total_bytes, is_uefi(), sys_page.selected_bootloader(),
                              sys_page.selected_kernels(), multilib_enabled, extra_packages)
+            if not disk_page.validate_settings(show_error=False):
+                raise ValueError('disk_layout_stale')
             partition_list = disk_page.planned_partitions(total_bytes)
         except (ValueError, OSError, subprocess.SubprocessError) as e:
             QMessageBox.critical(self, get_text("config_error"), get_text(str(e)))
@@ -1866,14 +2078,12 @@ class SummaryPage(InstallerPage):
                 "audio_config": {"audio": "pipewire"},
             },
 
-            "mirror_config": {
-                "mirror_regions": mirror_dict,
-            },
+            "mirror_config": mirror_page.mirror_config(),
 
             "bootloader_config": {
                 "bootloader": sys_page.selected_bootloader(),
                 "uki": False,
-                "removable": is_uefi() and sys_page.selected_bootloader() == "Grub",
+                "removable": is_uefi() and sys_page.selected_bootloader() in ("Grub", "Limine"),
             },
 
             "disk_config": {
@@ -1882,12 +2092,12 @@ class SummaryPage(InstallerPage):
                     {
                         "device": selected_disk_path,
                         "partitions": partition_list,
-                        "wipe": True,
+                        "wipe": disk_page.selected_mode() == 'erase',
                     }
                 ],
             },
 
-            "hostname": "zelixos",
+            "hostname": brand_text('hostname', 'zelixos'),
             "kernels": sys_page.selected_kernels(),
             "locale_config": {
                 "kb_layout": sys_page.kb_combo.currentText(),
@@ -1903,7 +2113,7 @@ class SummaryPage(InstallerPage):
 
             "additional_repositories": ["multilib"] if multilib_enabled else [],
 
-            "profile_config": {
+            "profile_config": None if selected_desktops == ['Minimal'] else {
                 "gfx_driver": None,
                 "greeter": greeter,
                 "profile": {
@@ -1917,7 +2127,7 @@ class SummaryPage(InstallerPage):
 
             "services": [],
             "custom_commands": self._build_custom_commands(multilib_enabled, extra_packages),
-            "swap": {"enabled": True, "algorithm": "zstd"},
+            "swap": {"enabled": disk_page.zram_enabled(), "algorithm": "zstd"},
             "timezone": sys_page.tz_combo.currentText(),
         }
 
@@ -1943,63 +2153,53 @@ class SummaryPage(InstallerPage):
         if formatted_users:
             arch_creds["!users"] = formatted_users
 
-        # Root password: fall back to first user's password if not set
         root_pw = user_page.root_pass.text()
-        if not root_pw and user_page.users:
-            root_pw = user_page.users[0]["password"]
         if root_pw:
             arch_creds["!root-password"] = root_pw
 
         # Clean up any old temp config files before generating new ones
-        if hasattr(self.main_window, "cleanup_install_files"):
-            self.main_window.cleanup_install_files()
+        if self.main_window.cleanup_install_files() is False:
+            return False
 
-        config_path = None
-        creds_path = None
         try:
             with tempfile.NamedTemporaryFile(delete=False, mode="w", encoding="utf-8",
                                               prefix="zelix_config_", suffix=".json") as config_file:
-                config_path = config_file.name
+                self.main_window.install_config_path = config_file.name
                 json.dump(arch_config, config_file, indent=4, ensure_ascii=False)
 
             with tempfile.NamedTemporaryFile(delete=False, mode="w", encoding="utf-8",
                                               prefix="zelix_creds_", suffix=".json") as creds_file:
-                creds_path = creds_file.name
+                self.main_window.install_creds_path = creds_file.name
                 json.dump(arch_creds, creds_file, indent=4, ensure_ascii=False)
 
+            mount_plan = mount_specs(arch_config)
+            root_device = next(part['device'] for part in mount_plan if part['mountpoint'] == '/')
+            boot_device = next(part['device'] for part in mount_plan if part['mountpoint'] == '/boot')
+            home_device = next((part['device'] for part in mount_plan
+                                if part['mountpoint'] == '/home' and part['device'] != root_device), '-')
             self.main_window.install_target = {
                 "disk": selected_disk_path,
                 "storage": storage,
-                "root": partition_path(selected_disk_path, 2),
-                "boot": partition_path(selected_disk_path, 1),
-                "home": partition_path(selected_disk_path, 3) if len(partition_list) == 3 else "-",
-                "desktops": [desktop.slug for desktop in desktops_for(selected_desktops)], "greeter": greeter,
+                "root": root_device,
+                "boot": boot_device,
+                "home": home_device,
+                "desktops": [desktop.slug for desktop in desktops_for(selected_desktops)] or ['-'], "greeter": greeter or '-',
                 "bootloader": sys_page.selected_bootloader(),
                 "multilib": "true" if multilib_enabled else "false",
                 "packages": post_install_packages(extra_packages),
                 "components": components,
                 "installation_type": self.main_window.profile_page.installation_profile(),
             }
-            self.main_window.install_config_path = config_path
-            self.main_window.install_creds_path = creds_path
             return True
         except Exception as e:
-            if config_path and os.path.exists(config_path):
-                try:
-                    os.remove(config_path)
-                except Exception:
-                    pass
-            if creds_path and os.path.exists(creds_path):
-                try:
-                    os.remove(creds_path)
-                except Exception:
-                    pass
+            self.main_window.cleanup_install_files()
             QMessageBox.critical(self, get_text("error_title"), get_text("config_failed").format(error=e))
             return False
 
     def retranslate(self):
         self.title_label.setText(get_text("summary_title"))
         self.finish_btn.setText(get_text("start_install_btn"))
+        self.refresh_checks_btn.setText(get_text('preflight_refresh'))
         self.back_btn.setText(get_text("back"))
         self.next_btn.setText(get_text("next")) if hasattr(self, "next_btn") else None
 
@@ -2015,9 +2215,7 @@ class InstallProgressPage(InstallerPage):
         super().__init__(parent)
 
         self.title_label = QLabel()
-        self.title_label.setStyleSheet(
-            "font-size: 26px; font-weight: bold; color: #FFFFFF; margin-bottom: 10px;"
-        )
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
         self.main_layout.addWidget(self.title_label)
 
         self.log_console = QPlainTextEdit()
@@ -2029,15 +2227,19 @@ class InstallProgressPage(InstallerPage):
             font-family: 'Consolas', 'Monospace';
             font-size: 13px;
             padding: 10px;
-            border-radius: 6px;
+            border-radius: 2px;
         """)
         self.main_layout.addWidget(self.log_console)
+        self.result_label = QLabel()
+        self.result_label.setWordWrap(True)
+        self.result_label.hide()
+        self.main_layout.addWidget(self.result_label)
 
         self.ansi_escape = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 
         self.finish_btn = QPushButton()
         self.finish_btn.setStyleSheet(
-            "background: #FFFFFF; color: #000000; font-weight: bold; font-size: 16px; border-radius: 6px; padding: 12px;"
+            "background: #FFFFFF; color: #000000; font-weight: bold; font-size: 16px; border-radius: 2px; padding: 12px;"
         )
         self.finish_btn.hide()
         self.finish_btn.clicked.connect(lambda: os.system("reboot"))
@@ -2071,6 +2273,7 @@ class InstallProgressPage(InstallerPage):
             return
 
         self.log_console.clear()
+        self.result_label.hide()
         fd, self.log_path = tempfile.mkstemp(prefix="zelix-install-", suffix=".log")
         os.close(fd)
         self.log_console.appendPlainText("Log: " + self.log_path)
@@ -2113,10 +2316,10 @@ class InstallProgressPage(InstallerPage):
 
     def install_failed(self, message):
         self.title_label.setText(get_text("install_title_fail"))
-        self.title_label.setStyleSheet("font-size: 28px; color: #e74c3c;")
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
         self.log_console.appendPlainText(message)
+        self.show_result(False, message)
         self.main_window.cleanup_install_files()
-        self.main_window.disk_page.clear_secrets()
 
     def process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -2168,8 +2371,22 @@ class InstallProgressPage(InstallerPage):
         self.title_label.setText(get_text("install_title_done"))
         self.log_console.appendPlainText(get_text("install_done_msg"))
         self.finish_btn.show()
+        self.show_result(True)
         self.main_window.cleanup_install_files()
-        self.main_window.disk_page.clear_secrets()
+
+    def show_result(self, success, message=''):
+        target = getattr(self.main_window, 'install_target', None) or {}
+        details = [get_text('install_result_success' if success else 'install_result_failed')]
+        if target:
+            details.extend((get_text('install_result_disk').format(value=target['disk']),
+                            get_text('install_result_desktops').format(value='Minimal' if target['desktops'] == ['-'] else ', '.join(target['desktops'])),
+                            get_text('install_result_bootloader').format(value=target['bootloader'])))
+        if self.log_path:
+            details.append(get_text('install_result_log').format(value=self.log_path))
+        if message and not success:
+            details.append(message)
+        self.result_label.setText('\n'.join(details))
+        self.result_label.show()
 
     def retranslate(self):
         self.title_label.setText(get_text("install_title_running"))
@@ -2183,15 +2400,20 @@ class InstallProgressPage(InstallerPage):
 class MainWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ZelixOS Installer")
-        for icon_candidate in (
-            "/usr/share/zelix/zelix-installer.png",
-            "/usr/share/pixmaps/zelix-installer.png",
-            "/usr/share/zelix/zelix-icon.png",
-        ):
-            if os.path.exists(icon_candidate):
-                self.setWindowIcon(QIcon(icon_candidate))
-                break
+        self.setWindowTitle(brand_text('window_title', 'ZelixOS Installer'))
+        configured_icon = asset_path('window_icon', 'icons/zelixos_logo.png')
+        if configured_icon.is_file():
+            self.setWindowIcon(QIcon(str(configured_icon)))
+        if not configured_icon.is_file():
+            for icon_candidate in (
+                "/usr/share/zelix/zelix-installer.png",
+                "/usr/share/pixmaps/zelix-installer.png",
+                "/usr/share/zelix/zelix-icon.png",
+            ):
+                if os.path.exists(icon_candidate):
+                    self.setWindowIcon(QIcon(icon_candidate))
+                    break
+        self.keyboard_layout = AppKeyboardLayout(QApplication.instance(), self)
         self.setMinimumSize(800, 600)
         self.resize(1024, 720)
 
@@ -2202,7 +2424,7 @@ class MainWindow(QWidget):
         # Right content area
         content_frame = QFrame()
         content_frame.setObjectName("installer_content")
-        content_frame.setStyleSheet("QFrame#installer_content { background-color: #121318; }")
+        content_frame.setStyleSheet("QFrame#installer_content { background-color: #0b0b0c; }")
         content_layout = QVBoxLayout(content_frame)
         content_layout.setContentsMargins(0, 0, 0, 0)
 
@@ -2223,6 +2445,7 @@ class MainWindow(QWidget):
                                "disk_page", "user_page", "extra_page", "summary_page", "install_page"), self.pages):
             setattr(self, name, page)
         self.system_page.kernel_list.itemSelectionChanged.connect(self.disk_page.refresh_layout)
+        self.system_page._keyboard_layout_changed(self.system_page.kb_combo.currentText())
         self.profile_page = InstallationTypePage(self, get_text)
         self.pages.insert(2, self.profile_page)
         for page in self.pages:
@@ -2247,65 +2470,111 @@ class MainWindow(QWidget):
 
         self.setStyleSheet("""
             QWidget {
-                font-family: 'Segoe UI', 'Noto Sans', sans-serif;
-                color: #FFFFFF;
+                font-family: 'Hanken Grotesk', 'Noto Sans', 'Segoe UI', sans-serif;
+                color: #f2f2f3;
             }
-            QLineEdit, QComboBox, QListWidget {
-                background-color: #17181D;
-                border: 1px solid #282932;
-                border-radius: 6px;
-                padding: 10px;
-                font-size: 14px;
-                color: #FFFFFF;
+            QLineEdit, QComboBox, QListWidget, QSpinBox {
+                background-color: #131314;
+                border: 1px solid #2a2a2e;
+                border-radius: 2px;
+                padding: 8px;
+                font-size: 13px;
+                color: #f2f2f3;
             }
-            QLineEdit:focus, QComboBox:focus {
-                border: 1px solid #FFFFFF;
+            QLineEdit:focus, QComboBox:focus, QListWidget:focus, QSpinBox:focus {
+                border: 1px solid #a1a1a6;
+            }
+            QListWidget::item:selected, QTreeWidget::item:selected, QComboBox QAbstractItemView::item:selected {
+                background-color: #3a3a3f;
+                color: #f2f2f3;
+            }
+            QCheckBox { spacing: 8px; }
+            QCheckBox::indicator, QTreeWidget::indicator {
+                width: 16px;
+                height: 16px;
+                background: #131314;
+                border: 1px solid #77777c;
+                border-radius: 2px;
+            }
+            QCheckBox::indicator:hover, QTreeWidget::indicator:hover {
+                border-color: #f2f2f3;
+            }
+            QCheckBox::indicator:checked, QTreeWidget::indicator:checked {
+                background: #f2f2f3;
+                border: 1px solid #f2f2f3;
+                image: url(CHECK_ICON);
+            }
+            QTreeWidget::indicator:indeterminate {
+                background: #f2f2f3;
+                border: 1px solid #f2f2f3;
+                image: url(MINUS_ICON);
+            }
+            QCheckBox::indicator:disabled, QTreeWidget::indicator:disabled {
+                background: #1b1b1d;
+                border-color: #444449;
+            }
+            QRadioButton { spacing: 8px; }
+            QRadioButton::indicator {
+                width: 16px;
+                height: 16px;
+                background: #131314;
+                border: 1px solid #77777c;
+                border-radius: 9px;
+            }
+            QRadioButton::indicator:hover { border-color: #f2f2f3; }
+            QRadioButton::indicator:checked {
+                background: #f2f2f3;
+                border: 4px solid #3a3a3f;
+                border-radius: 9px;
             }
             QPushButton {
-                background-color: #1A1B22;
-                color: #FFFFFF;
-                border: 1px solid #2C2D38;
-                border-radius: 6px;
-                padding: 10px 18px;
-                font-weight: 600;
-                font-size: 14px;
+                background-color: #18181a;
+                color: #f2f2f3;
+                border: 1px solid #3a3a3f;
+                border-radius: 2px;
+                padding: 9px 16px;
+                font-weight: 500;
+                font-size: 13px;
             }
             QPushButton:hover {
-                background-color: #252630;
-                border: 1px solid #444654;
-                color: #FFFFFF;
+                background-color: #222225;
+                border: 1px solid #68686d;
+                color: #f2f2f3;
             }
             QPushButton:pressed {
-                background-color: #FFFFFF;
-                color: #000000;
+                background-color: #dadadd;
+                color: #0b0b0c;
             }
             QPushButton#primary_btn {
-                background-color: #FFFFFF;
-                color: #000000;
-                border: 1px solid #FFFFFF;
-                font-weight: bold;
+                background-color: #f2f2f3;
+                color: #0b0b0c;
+                border: 1px solid #f2f2f3;
+                font-weight: 600;
             }
             QPushButton#primary_btn:hover {
-                background-color: #E0E0E0;
-                border: 1px solid #E0E0E0;
-                color: #000000;
+                background-color: #d8d8da;
+                border: 1px solid #d8d8da;
+                color: #0b0b0c;
             }
             QPushButton#primary_btn:pressed {
-                background-color: #CCCCCC;
+                background-color: #c6c6c9;
             }
             QPushButton:disabled {
-                background-color: #111215;
-                color: #444450;
-                border: 1px solid #1C1D24;
+                background-color: #101011;
+                color: #66666b;
+                border: 1px solid #26262a;
             }
             QPushButton#primary_btn:disabled {
-                background-color: #1E1F26;
-                color: #555565;
-                border: 1px solid #2A2B35;
+                background-color: #242426;
+                color: #77777c;
+                border: 1px solid #333337;
             }
-        """)
+        """.replace('CHECK_ICON', asset_path('selection_check', 'icons/selection-check.svg').as_posix())
+           .replace('MINUS_ICON', asset_path('selection_minus', 'icons/selection-minus.svg').as_posix()))
 
         self.retranslate_all()
+        self.style_filter = install_brand_styles(self)
+        self.style_filter.on_change = self.summary_page.refresh_theme
         self.footer_timer = QTimer(self)
         self.footer_timer.timeout.connect(self.sync_footer)
         self.footer_timer.start(250)
@@ -2333,19 +2602,136 @@ class MainWindow(QWidget):
     def sync_footer(self):
         self.navigator.sync(self.stacked_widget.currentIndex(), self.pages.index(self.install_page), self.forward_control())
 
+    def settings_data(self):
+        system, desktop, disk = self.system_page, self.desktop_page, self.disk_page
+        return {
+            'version': 1,
+            'locale': system.system_language_combo.currentData(),
+            'keyboard': system.kb_combo.currentText(),
+            'timezone': system.tz_combo.currentText(),
+            'kernels': system.selected_kernels(),
+            'bootloader': system.selected_bootloader(),
+            'desktops': desktop.selected_desktops(),
+            'greeter': desktop.greeter_combo.currentData(),
+            'mirror_regions': self.mirror_page.get_selected_regions(),
+            'profile': self.profile_page.installation_profile(),
+            'components': [name for name, box in self.profile_page.component_items.items() if box.isChecked()],
+            'packages': self.extra_page.get_selected_packages(),
+            'multilib': self.extra_page.multilib_check.isChecked(),
+            'root_fs': disk.root_fs_combo.currentData(),
+            'home_fs': disk.home_fs_combo.currentData(),
+            'separate_home': disk.separate_home_check.isChecked(),
+            'root_gib': disk.root_size_spin.value(),
+            'compression': disk.compression_check.isChecked(),
+            'zram': disk.zram_check.isChecked(),
+        }
+
+    def export_settings(self):
+        path, _ = QFileDialog.getSaveFileName(self, get_text('settings_export'),
+                                              'zelixins-settings.json', 'JSON (*.json)')
+        if path:
+            try:
+                write_settings(path, self.settings_data())
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, get_text('error_title'), str(error))
+
+    def import_settings(self):
+        path, _ = QFileDialog.getOpenFileName(self, get_text('settings_import'), '', 'JSON (*.json)')
+        if not path:
+            return
+        try:
+            data = read_settings(path)
+            system, desktop, disk = self.system_page, self.desktop_page, self.disk_page
+            choices = (
+                (system.system_language_combo, data['locale']),
+                (system.kb_combo, data['keyboard']),
+                (system.tz_combo, data['timezone']),
+                (system.bootloader_combo, data['bootloader']),
+                (disk.root_fs_combo, data['root_fs']),
+                (disk.home_fs_combo, data['home_fs']),
+            )
+            for combo, value in choices:
+                if combo.findData(value) < 0 and combo.findText(value) < 0:
+                    raise ValueError(get_text('settings_unavailable') + ': ' + str(value))
+            if not data['desktops'] or (data['desktops'] != ['Minimal'] and
+                                         any(name not in desktop.checkboxes for name in data['desktops'])):
+                raise ValueError(get_text('settings_unavailable'))
+            if any(name not in self.profile_page.component_items for name in data['components']):
+                raise ValueError(get_text('settings_unavailable'))
+            custom_packages = [name for name in data['packages'] if name not in self.extra_page.package_items]
+            if custom_packages:
+                if any(not re.fullmatch(r'[a-z0-9][a-z0-9@._+\-]*', name) for name in custom_packages):
+                    raise ValueError(get_text('settings_unavailable'))
+                missing = available_packages(custom_packages)
+                if missing != []:
+                    raise ValueError(get_text('settings_unavailable') + ': ' +
+                                     ', '.join(missing or custom_packages))
+            if any(name not in [item.data(Qt.ItemDataRole.UserRole) for item in
+                                (system.kernel_list.item(i) for i in range(system.kernel_list.count()))]
+                   for name in data['kernels']):
+                raise ValueError(get_text('settings_unavailable'))
+            if data['profile'] not in self.profile_page.profile_cards:
+                raise ValueError(get_text('settings_unavailable'))
+            if data['greeter'] not in compatible_greeters(data['desktops']) and not (data['desktops'] == ['Minimal'] and data['greeter'] is None):
+                raise ValueError(get_text('settings_unavailable'))
+            if any(name not in [key for _, key in self.mirror_page.mirror_regions]
+                   for name in data['mirror_regions']):
+                raise ValueError(get_text('settings_unavailable'))
+            for combo, value in choices[:4]:
+                index = combo.findData(value)
+                combo.setCurrentIndex(index if index >= 0 else combo.findText(value))
+            for i in range(system.kernel_list.count()):
+                item = system.kernel_list.item(i)
+                item.setSelected(item.data(Qt.ItemDataRole.UserRole) in data['kernels'])
+            desktop.minimal_check.setChecked(data['desktops'] == ['Minimal'])
+            for name, box in desktop.checkboxes.items():
+                box.setChecked(name in data['desktops'])
+            if data['desktops'] != ['Minimal']:
+                index = desktop.greeter_combo.findData(data['greeter'])
+                if index < 0:
+                    raise ValueError(get_text('settings_unavailable'))
+                desktop.greeter_combo.setCurrentIndex(index)
+            self.profile_page.set_profile(data['profile'])
+            for name, box in self.profile_page.component_items.items():
+                box.setChecked(name in data['components'])
+            for package in custom_packages:
+                self.extra_page.custom_package_input.setText(package)
+                self.extra_page._add_custom_package()
+            self.extra_page.apply_profile_packages(data['packages'])
+            self.extra_page.multilib_check.setChecked(data['multilib'])
+            for i in range(self.mirror_page.mirror_list.count()):
+                item = self.mirror_page.mirror_list.item(i)
+                item.setSelected(item.data(Qt.ItemDataRole.UserRole) in data['mirror_regions'])
+            self.mirror_page.speed_check.setChecked(False)
+            for combo, value in choices[4:]:
+                combo.setCurrentIndex(combo.findData(value))
+            disk.separate_home_check.setChecked(data['separate_home'])
+            disk.root_size_spin.setValue(data['root_gib'])
+            disk.compression_check.setChecked(data['compression'])
+            disk.zram_check.setChecked(data['zram'])
+            disk.refresh_layout()
+            self.profile_page.refresh_compatibility()
+            QMessageBox.information(self, get_text('settings_import'), get_text('settings_loaded'))
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError) as error:
+            QMessageBox.warning(self, get_text('error_title'), str(error))
+
     def cleanup_install_files(self):
-        for attr in ("install_config_path", "install_creds_path"):
+        failures = []
+        for attr in ("install_creds_path", "install_config_path"):
             path = getattr(self, attr, None)
-            if path and os.path.exists(path):
+            if path:
                 try:
                     os.remove(path)
-                except Exception:
+                except FileNotFoundError:
                     pass
-            if hasattr(self, attr):
-                delattr(self, attr)
-
-        self.install_config_path = None
-        self.install_creds_path = None
+                except OSError as error:
+                    failures.append(str(error))
+                    continue
+                setattr(self, attr, None)
+        if failures:
+            QMessageBox.warning(self, get_text("error_title"),
+                                get_text("cleanup_failed") + "\n" + "\n".join(failures))
+        return not failures
 
     def closeEvent(self, event):
         progress = self.install_page
@@ -2353,8 +2739,10 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, get_text("step_10"), get_text("still_running"))
             event.ignore()
             return
-        self.cleanup_install_files()
-        self.disk_page.clear_secrets()
+        if not self.cleanup_install_files():
+            event.ignore()
+            return
+        self.keyboard_layout.close()
         event.accept()
 
     def retranslate_all(self):
@@ -2378,6 +2766,10 @@ class MainWindow(QWidget):
         if not 0 <= target_index < len(self.pages):
             return False
 
+        if (target_index > self.pages.index(self.mirror_page)
+                and self.mirror_page.speed_check.isChecked() and not self.mirror_page.ranked):
+            return False
+
         # Installation is intentionally one-way once the process page opens.
         if current_index == install_index and target_index != install_index:
             return False
@@ -2396,13 +2788,39 @@ class MainWindow(QWidget):
                 QMessageBox.warning(self, get_text("greeter"), get_text(str(error)))
                 return False
 
+        if current_index == self.pages.index(self.system_page) and target_index > current_index:
+            try:
+                if not self.keyboard_layout.state:
+                    raise ValueError('keyboard_invalid')
+                self.system_page.selected_system_locale()
+                self.system_page.selected_bootloader()
+            except ValueError as error:
+                message = get_text('system_language_invalid') if 'language' in str(error) else get_text(str(error))
+                QMessageBox.warning(self, get_text('error_title'), message)
+                return False
+
         if current_index == self.pages.index(self.disk_page) and target_index > current_index:
             if not self.disk_page.validate_settings():
                 return False
 
+        user_index = self.pages.index(self.user_page)
+        if target_index > current_index and target_index > user_index and not self.user_page.valid_accounts():
+            self.stacked_widget.setCurrentIndex(user_index)
+            self.update_sidebar()
+            return False
+
         self.profile_page.refresh_compatibility()
 
         if self.pages[target_index] is self.summary_page:
+            try:
+                if not self.keyboard_layout.state:
+                    raise ValueError('keyboard_invalid')
+                self.system_page.selected_system_locale()
+                self.system_page.selected_bootloader()
+            except ValueError as error:
+                message = get_text('system_language_invalid') if 'language' in str(error) else get_text(str(error))
+                QMessageBox.warning(self, get_text('error_title'), message)
+                return False
             self.summary_page.update_summary()
 
         self.stacked_widget.setCurrentIndex(target_index)

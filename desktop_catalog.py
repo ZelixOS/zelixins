@@ -76,6 +76,8 @@ IMAGE_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.webp')
 def desktops_for(names):
     if isinstance(names, str):
         names = [names]
+    if names in (['Minimal'], ['-']):
+        return []
     result = []
     for name in names:
         desktop = BY_NAME.get(name) or BY_SLUG.get(name)

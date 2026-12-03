@@ -6,6 +6,8 @@ from install_profiles import ZELIX_APPS
 
 GREETERS = {desktop.name: desktop.recommended for desktop in DESKTOPS}
 MULTILIB_PACKAGES = {'steam'}
+BOOTLOADERS = {'Grub', 'Systemd-boot', 'Refind', 'Limine'}
+UEFI_ONLY_BOOTLOADERS = {'Systemd-boot', 'Refind', 'Limine'}
 ZELIX_PACKAGES = {'yay', 'paru', *ZELIX_APPS, 'mkinitcpio-openswap',
                   'alci-calamares', 'calamares', 'ckbcomp', 'gquick-git', 'qrun-code-git'}
 
@@ -26,7 +28,9 @@ def post_install_packages(selected_packages):
 def validate_choices(size_bytes, uefi, bootloader, kernels, multilib, packages):
     if size_bytes < 25 * 1024**3:
         raise ValueError('policy_disk_size')
-    if not uefi and bootloader != 'Grub':
+    if bootloader not in BOOTLOADERS:
+        raise ValueError('policy_bootloader')
+    if not uefi and bootloader in UEFI_ONLY_BOOTLOADERS:
         raise ValueError('policy_bios')
     if not kernels:
         raise ValueError('policy_kernel')

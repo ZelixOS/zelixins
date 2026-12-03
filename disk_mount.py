@@ -21,7 +21,7 @@ def check_block(path):
 
 
 def existing_mapper(device):
-    data = json.loads(run(['lsblk', '--json', '--paths', '--output', 'PATH,TYPE', device], text=True).stdout)
+    data = json.loads(run(['lsblk', '--json', '--tree', '--paths', '--output', 'PATH,TYPE', device], text=True).stdout)
     found = []
     def visit(node):
         if node['type'] == 'crypt':
@@ -39,10 +39,12 @@ def existing_mapper(device):
 
 
 def read_password(path):
-    path = Path(path)
-    if path.stat().st_mode & 0o077:
-        raise ValueError('The credentials file must be private (0600).')
-    password = json.loads(path.read_text()).get('encryption_password', '')
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), encoding='utf-8') as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o077:
+            raise ValueError('The credentials file must be a private regular file.')
+        password = json.load(stream).get('encryption_password', '')
     if not isinstance(password, str) or len(password) < 8 or '\n' in password or '\x00' in password:
         raise ValueError('Missing or invalid encryption credentials.')
     return password.encode('utf-8')
@@ -147,6 +149,9 @@ def validate_fstab(text, specs, mounted_uuids):
         if len(fields) < 4:
             raise ValueError('Malformed fstab entry.')
         entries.setdefault(fields[1], []).append(fields)
+    unexpected = entries.keys() - {spec['mountpoint'] for spec in specs}
+    if unexpected:
+        raise ValueError('Unexpected fstab mountpoints: ' + ', '.join(sorted(unexpected)))
     for spec in specs:
         point = spec['mountpoint']
         matches = entries.get(point, [])

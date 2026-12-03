@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (
     QToolButton, QSizePolicy,
 )
 from desktop_catalog import desktops_for
+from branding import asset_path
 
 
 class PreviewDialog(QDialog):
@@ -84,9 +85,9 @@ class ThemePreview(QFrame):
         self.setObjectName('themePreview')
         self.setMinimumWidth(230)
         self.setStyleSheet('''
-            QFrame#themePreview { background: #191b22; border: 1px solid #30333d; border-radius: 10px; }
+            QFrame#themePreview { background: #191b22; border: 1px solid #30333d; border-radius: 2px; }
             QLabel { border: none; background: transparent; }
-            QToolButton { border: 1px solid #30333d; border-radius: 6px; background: #101217; padding: 0; }
+            QToolButton { border: 1px solid #30333d; border-radius: 2px; background: #101217; padding: 0; }
             QToolButton:hover { border-color: #b7c2d4; }
         ''')
         layout = QVBoxLayout(self)
@@ -116,14 +117,14 @@ class ThemePreview(QFrame):
         if component == 'desktop-theme':
             selected = desktops_for(self.main_window.desktop_page.selected_desktops())
             slugs = [desktop.slug for desktop in selected] or ['kde-plasma']
-            paths = [self.asset_root/'previews'/f'{slug}.png' for slug in slugs]
+            paths = [asset_path('previews', 'previews')/f'{slug}.png' for slug in slugs]
         elif component == 'wallpapers':
-            root = self.asset_root/'zelixdeps/usr/share/wallpapers'
-            default = root/'Zelix/minimalistic.png'
+            root = asset_path('wallpaper_gallery', 'zelixdeps/usr/share/wallpapers')
+            default = asset_path('kde_wallpaper', 'zelixdeps/usr/share/wallpapers/Zelix/minimalistic.png')
             paths = [default, *sorted(path for path in root.rglob('*') if path.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp') and path != default)]
         else:
             name = {'sddm-theme':'sddm', 'plymouth-theme':'plymouth', 'grub-theme':'grub'}.get(component)
-            paths = [self.asset_root/'previews/themes'/f'{name}.png'] if name else []
+            paths = [asset_path('theme_previews', 'previews/themes')/f'{name}.png'] if name else []
         return [path for path in paths if path.is_file()]
 
     def show_component(self, component, enlarge=False):
@@ -158,4 +159,4 @@ class ThemePreview(QFrame):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        QTimer.singleShot(0, self.render)
+        self.image_button.setIconSize(QSize(max(1, self.image_button.width()-6), 199))

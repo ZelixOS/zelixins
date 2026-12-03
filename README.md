@@ -4,14 +4,14 @@ Zelixins is the graphical installer for ZelixOS. It uses Archinstall for the bas
 
 ![Latest Zelixins welcome screen in the ZelixOS live desktop](docs/images/zelixins.png)
 
-The installer interface supports English, Turkish, and Spanish. The language selected here is independent of the locale installed on the target system.
+The installer interface supports English, Turkish, and Spanish. The installed system locale is selected separately from all UTF-8 locales available in the live system's glibc data.
 
 ## Before you install
 
 - Boot the ZelixOS live ISO and connect to the internet. Installation packages are downloaded from configured Arch and Zelix repositories.
-- Back up files from every disk you might select. The installer creates a new partition layout on the selected disk and erases its existing data.
+- Back up files from every disk you might select. Erase mode wipes the selected disk; replace and manual modes format only the partitions marked in the preview.
 - The target disk must have at least 25 GiB. The installer shows a proposed partition layout before installation.
-- The installer does not currently offer manual partition editing or disk encryption. Do not continue if the generated layout does not suit your needs.
+- Manual mode opens GParted for creating or resizing partitions, then assigns their mount points in the installer. Disk encryption is not available.
 - When testing, use a virtual machine first. Check the firmware mode, selected bootloader, desktop session, and reboot behavior.
 
 ## Installation walkthrough
@@ -24,7 +24,7 @@ Choose English, Türkçe, or Español in the language selector, then start the i
 
 ### 2. System and regional settings
 
-Set the installed system locale, keyboard layout, and time zone. Choose one or more kernels: Stable Linux, LTS, Zen, or Hardened. Select the bootloader that matches the machine's firmware. The available choices are systemd-boot and rEFInd for UEFI, and GRUB for BIOS or UEFI; on a BIOS boot, select GRUB.
+Set the installed system locale, keyboard layout, and time zone. The locale list is searchable, displays codes such as `tr_TR.UTF-8`, and includes the UTF-8 locales supplied by glibc on the live system. Choose one or more kernels: Stable Linux, LTS, Zen, or Hardened. Select the bootloader that matches the machine's firmware. UEFI offers systemd-boot, GRUB, rEFInd, and Limine. BIOS offers only GRUB; incompatible choices are disabled and checked again before installation. The current BIOS disk layout uses an Ext4 `/boot` partition, while Archinstall requires a FAT boot partition for Limine.
 
 ### 3. Installation type and appearance
 
@@ -48,15 +48,19 @@ Select one or more regions near you to provide package download mirrors. The wor
 
 ### 6. Target disk and partition layout
 
-Refresh the disk list if a drive is missing, then select the **whole target disk** carefully. Choose the root filesystem (Ext2/3/4, Btrfs, XFS, or F2FS). You may create a separate `/home` partition and choose its filesystem and the root partition size. Btrfs can use Zstandard compression; the preview updates as you change the layout.
+Refresh the disk list if a drive is missing, then select the target disk and one of three methods:
 
-The installer creates a boot partition (FAT32 on UEFI, Ext4 on BIOS), a root partition, and an optional separate home partition. Btrfs layouts use subvolumes. It does not create a swap partition. This is an automatic layout: manual partition editing, encryption, and preserving existing partitions are not currently available.
+- **Erase the disk:** Create a new FAT32 `/boot` on UEFI (Ext4 on BIOS), a root partition, and optionally a separate `/home`. Choose root and home filesystems and the root size. This erases the whole disk.
+- **Replace a partition:** Choose an existing system partition and a suitable boot partition. The system partition is formatted; the boot partition and other partitions are kept.
+- **Manual partitioning:** Use GParted to create or resize partitions, refresh the disk list, then assign distinct `/`, `/boot`, and optional `/home` partitions. Root is formatted. Boot and home are kept unless you explicitly select formatting for them.
 
-> **Destructive operation:** Proceeding formats the selected disk and removes its existing data. Confirm the device name and size in the partition preview. If you are unsure which disk is the target, stop and identify it in the live session before continuing.
+The plan lists each partition action before installation. An existing UEFI boot partition must be a FAT32 ESP; BIOS needs an Ext4 boot partition. Selected partitions must be unmounted, root needs at least 20 GiB, and the boot partition must have enough space for the selected kernels. Btrfs can use Zstandard compression. Zram is selected here and does not create an on-disk swap partition. Disk encryption is not available.
+
+> **Destructive operation:** Confirm the disk, partition paths, and Format/Keep actions in the preview and final summary. GParted applies its own partition changes before the installer continues.
 
 ### 7. Root password and user accounts
 
-You can set and confirm a root password. Add at least one regular user; the installer requires a user for a desktop login. Confirm the user's password and choose whether that account receives administrator (`sudo`) privileges. Administrator access is enabled by default. User names must be lowercase and may contain numbers, `_`, or `-`.
+You can set and confirm a root password. If you leave it blank, add at least one administrator. Add at least one regular user; the installer requires a user for a desktop login. Confirm the user's password and choose whether that account receives administrator (`sudo`) privileges. Administrator access is enabled by default. User names must be lowercase and may contain numbers, `_`, or `-`.
 
 ### 8. Applications and optional packages
 
@@ -64,7 +68,13 @@ Review the packages selected by the installation profile, search the catalogue, 
 
 ### 9. Installation summary
 
-Review the target disk and generated layout, locale, desktop sessions, login manager, keyboard, time zone, mirror regions, kernels, bootloader, users, and selected applications. Go back to change a choice. The **Start Installation** action asks you to confirm the destructive disk operation.
+Review the target disk and generated layout, locale, zram, desktop sessions, login manager, keyboard, time zone, mirror regions, kernels, bootloader, users, and selected applications. The checks below the summary verify connectivity, disk size, firmware/bootloader compatibility, and selected Arch repository packages. Refresh them after changing your network or mirror setup. The checks run again before installation. Go back to change a choice. The **Start Installation** action asks you to confirm the destructive disk operation.
+
+## Branding configuration
+
+Edit [`config/branding.json`](config/branding.json) to set the displayed distro name, window title, installed hostname, image paths, and UI colors. Image paths are relative to the installer directory; for example, set `images.logo` to `icons/my-logo.png` and place that file there. `images.previews`, `images.backgrounds`, and `images.theme_previews` select image directories. The `colors` object maps current six-digit hex colors to replacements; changing a value updates all matching installer styles. Restart the installer after editing the config. Package recipes must include the `config` directory and any new images.
+
+The branding file controls the installer UI and hostname. Zelix-specific package profiles, application names, and post-install assets still need separate changes for another distribution.
 
 ### 10. Installation progress and first boot
 

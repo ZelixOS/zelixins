@@ -21,11 +21,16 @@ DESKTOPS=$5 GREETER=$6 BOOTLOADER=$7 MULTILIB=$8
 APPEARANCE=$9
 shift 9
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-python "$SCRIPT_DIR/desktop_setup.py" validate "$DESKTOPS" "$GREETER"
+if [[ $DESKTOPS == - ]]; then
+    [[ $GREETER == - ]] || exit 2
+    [[ ,$APPEARANCE, != *,desktop-theme,* && ,$APPEARANCE, != *,wallpapers,* && ,$APPEARANCE, != *,sddm-theme,* ]] || exit 2
+else
+    python "$SCRIPT_DIR/desktop_setup.py" validate "$DESKTOPS" "$GREETER"
+fi
 python "$SCRIPT_DIR/install_profiles.py" validate "$APPEARANCE" "$DESKTOPS" "$GREETER" "$BOOTLOADER"
 has_component() { [[ ,$APPEARANCE, == *,$1,* ]]; }
 [[ $EUID == 0 && -d "$DEPS_PATH" ]] || exit 2
-case "$GREETER" in sddm|gdm|lightdm-gtk-greeter|ly) ;; *) exit 2;; esac
+case "$GREETER" in sddm|gdm|lightdm-gtk-greeter|ly) ;; -) [[ $DESKTOPS == - ]] || exit 2;; *) exit 2;; esac
 case "$MULTILIB" in true|false) ;; *) exit 2;; esac
 for device in "$ROOT_PART" "$BOOT_PART"; do [[ -b $device ]] || exit 2; done
 [[ $HOME_PART == - || -b $HOME_PART ]] || exit 2
@@ -100,6 +105,7 @@ for package in "$@"; do
         [[ $aur_package =~ ^[a-z0-9][a-z0-9@._+-]*$ ]] || exit 2
         AUR_PACKAGES+=("$aur_package")
     else
+        [[ $package =~ ^[a-z0-9][a-z0-9@._+-]*$ ]] || exit 2
         PACMAN_PACKAGES+=("$package")
     fi
 done
@@ -108,7 +114,7 @@ if (( ${#AUR_PACKAGES[@]} )); then
 fi
 if (( ${#PACMAN_PACKAGES[@]} )); then
     # Package failures are critical; propagate the result to the installer UI.
-    arch-chroot "$TARGET" pacman -Syu --noconfirm --needed "${PACMAN_PACKAGES[@]}"
+    arch-chroot "$TARGET" pacman -Syu --noconfirm --needed -- "${PACMAN_PACKAGES[@]}"
 fi
 if (( ${#AUR_PACKAGES[@]} )); then
     AUR_ACCOUNT=$(awk -F: '$3 >= 1000 && $3 < 65534 && $6 ~ /^\/home\// {print $1 ":" $6; exit}' "$TARGET/etc/passwd")
@@ -116,7 +122,7 @@ if (( ${#AUR_PACKAGES[@]} )); then
     AUR_USER=${AUR_ACCOUNT%%:*}
     AUR_HOME=${AUR_ACCOUNT#*:}
     mkdir -p "$TARGET/etc/sudoers.d"
-    AUR_SUDOERS="$TARGET/etc/sudoers.d/90-zelixins-aur"
+    AUR_SUDOERS=$(mktemp "$TARGET/etc/sudoers.d/90-zelixins-aur-XXXXXXXX")
     printf '%s ALL=(root) NOPASSWD: /usr/bin/pacman\n' "$AUR_USER" > "$AUR_SUDOERS"
     chmod 440 "$AUR_SUDOERS"
     arch-chroot "$TARGET" runuser -u "$AUR_USER" -- \
@@ -138,7 +144,9 @@ if has_component desktop-theme; then
             fi
         done < "$TARGET/etc/passwd"
     fi
-    python "$SCRIPT_DIR/desktop_setup.py" install "$TARGET" "$SCRIPT_DIR" "$DESKTOPS" "$GREETER"
+    if [[ $DESKTOPS != - ]]; then
+        python "$SCRIPT_DIR/desktop_setup.py" install "$TARGET" "$SCRIPT_DIR" "$DESKTOPS" "$GREETER"
+    fi
 fi
 cat > "$TARGET/etc/os-release" <<'EOF'
 NAME="ZelixOS"
@@ -175,8 +183,12 @@ for other in sddm gdm lightdm plasmalogin ly ly@tty1; do
         arch-chroot "$TARGET" systemctl disable "$other.service"
     fi
 done
-arch-chroot "$TARGET" systemctl enable "$SERVICE.service"
-arch-chroot "$TARGET" systemctl set-default graphical.target
+if [[ $GREETER != - ]]; then
+    arch-chroot "$TARGET" systemctl enable "$SERVICE.service"
+    arch-chroot "$TARGET" systemctl set-default graphical.target
+else
+    arch-chroot "$TARGET" systemctl set-default multi-user.target
+fi
 
 # Preserve archinstall's kernel/storage hooks; Plymouth is strictly opt-in.
 set_stage boot
@@ -251,6 +263,10 @@ elif [[ $BOOTLOADER == Systemd-boot ]]; then
             sed -i '/^options / { /splash/! s/$/ quiet splash/; }' "$entry"
         fi
     done
+elif [[ $BOOTLOADER == Limine ]]; then
+    splash_arg=-
+    if has_component plymouth-theme; then splash_arg=splash; fi
+    python "$SCRIPT_DIR/limine_config.py" "$TARGET" "$splash_arg"
 elif [[ $BOOTLOADER == Refind ]] && has_component plymouth-theme; then
     # Archinstall's rEFInd stanza is outside GRUB/systemd-boot configuration.
     for conf in "$TARGET/boot/refind_linux.conf" "$TARGET/boot/EFI/refind/refind_linux.conf"; do

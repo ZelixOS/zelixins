@@ -185,7 +185,8 @@ def verify_target(target, components, desktops, greeter, bootloader):
     service = {'lightdm-gtk-greeter': 'lightdm', 'ly': 'ly@'}.get(greeter, greeter)
     if service == 'ly@' and not (target/'usr/lib/systemd/system/ly@.service').is_file():
         service = 'ly'
-    file('usr/lib/systemd/system/'+service+'.service')
+    if greeter != '-':
+        file('usr/lib/systemd/system/'+service+'.service')
     if 'sddm-theme' in selected:
         file('usr/share/sddm/themes/zelix-aurora/Main.qml')
         parser = configparser.ConfigParser(interpolation=None, strict=False)

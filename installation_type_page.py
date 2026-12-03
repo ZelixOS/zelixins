@@ -7,6 +7,7 @@ from PyQt6.QtWidgets import (
 )
 from desktop_catalog import compatible_greeters
 from theme_preview import ThemePreview
+from branding import PAGE_TITLE_STYLE
 from install_profiles import PROFILES, COMPONENTS, preset, effective_components
 
 
@@ -44,19 +45,14 @@ class InstallationTypePage(QWidget):
             QWidget#installationTypePage { background: #121318; }
             QScrollArea#profileScroll { border: none; background: transparent; }
             QWidget#profileBody { background: #121318; }
-            QFrame#profileCard { background: #191b22; border: 1px solid #30333d; border-radius: 10px; }
+            QFrame#profileCard { background: #191b22; border: 1px solid #30333d; border-radius: 2px; }
             QFrame#profileCard:hover { background: #1e212a; border-color: #636b79; }
             QFrame#profileCard[selected="true"] { background: #242832; border: 1px solid #d4d9e3; }
             QFrame#profileCard QRadioButton { font-size: 15px; font-weight: 600; background: transparent; spacing: 9px; }
-            QRadioButton::indicator { width: 14px; height: 14px; border: 1px solid #777f8e; border-radius: 8px; background: #121318; }
-            QRadioButton::indicator:checked { background: #eef1f7; border: 3px solid #616a7b; }
             QLabel#cardDescription { color: #aeb5c2; font-size: 12px; border: none; background: transparent; }
-            QFrame#appearancePanel { background: #191b22; border: 1px solid #30333d; border-radius: 10px; }
+            QFrame#appearancePanel { background: #191b22; border: 1px solid #30333d; border-radius: 2px; }
             QFrame#appearanceRow { border: none; background: transparent; }
             QCheckBox { background: transparent; spacing: 10px; font-size: 13px; font-weight: 500; }
-            QCheckBox::indicator { width: 15px; height: 15px; border-radius: 4px; border: 1px solid #606a7b; background: #101217; }
-            QCheckBox::indicator:checked { background: #e1e7f0; border: 1px solid #e1e7f0; image: url(CHECK_ICON); }
-            QCheckBox::indicator:disabled { border-color: #393e49; background: #181b21; }
             QLabel#componentHint { color: #929cab; font-size: 11px; border: none; background: transparent; }
             QLabel#selectionDetail { color: #b8c0ce; font-size: 12px; }
             QLabel#sectionCaption { color: #a5afbf; font-size: 11px; font-weight: 600; letter-spacing: 1px; }
@@ -64,7 +60,7 @@ class InstallationTypePage(QWidget):
             QScrollBar::handle:vertical { background: #454d5c; border-radius: 3px; min-height: 32px; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
             QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-        '''.replace('CHECK_ICON', (Path(__file__).resolve().parent / 'icons/selection-check.svg').as_posix()))
+        ''')
         outer = QVBoxLayout(self)
         outer.setContentsMargins(28, 24, 24, 20)
         outer.setSpacing(12)
@@ -78,7 +74,7 @@ class InstallationTypePage(QWidget):
         content.setContentsMargins(0, 0, 8, 0)
         content.setSpacing(14)
         self.title_label = QLabel()
-        self.title_label.setStyleSheet('font-size: 28px; font-weight: 650;')
+        self.title_label.setStyleSheet(PAGE_TITLE_STYLE)
         self.subtitle = QLabel()
         self.subtitle.setWordWrap(True)
         self.subtitle.setStyleSheet('color: #a7afbd; font-size: 12px;')
@@ -245,6 +241,7 @@ class InstallationTypePage(QWidget):
             greeter = None
         bootloader = self.main_window.system_page.selected_bootloader()
         allowed = compatible_greeters(desktop.selected_desktops())
+        minimal = desktop.selected_desktops() == ['Minimal']
         for name, active, available in (
             ('grub-theme', bootloader == 'Grub', True),
             ('sddm-theme', greeter == 'sddm', 'sddm' in allowed),
@@ -257,6 +254,11 @@ class InstallationTypePage(QWidget):
             elif self._profile in ('standard', 'full'):
                 box.setChecked(True)
             box.blockSignals(False)
+        for name in ('desktop-theme', 'wallpapers', 'sddm-theme'):
+            box = self.component_items[name]
+            box.setEnabled(not minimal and (name != 'sddm-theme' or 'sddm' in allowed))
+            if minimal:
+                box.setChecked(False)
         self.preview.render()
         self.component_hints['grub-theme'].setText(self.tr_text('theme_grub_active' if bootloader == 'Grub' else 'theme_grub_switch'))
         self.component_hints['sddm-theme'].setText(self.tr_text(
@@ -264,7 +266,7 @@ class InstallationTypePage(QWidget):
         self._profile_description()
 
     def get_selected_components(self):
-        selected = [name for name, box in self.component_items.items() if box.isChecked()]
+        selected = [name for name, box in self.component_items.items() if box.isChecked() and box.isEnabled()]
         greeter = self.main_window.desktop_page.selected_greeter()
         bootloader = self.main_window.system_page.selected_bootloader()
         return list(effective_components(selected, greeter, bootloader))
